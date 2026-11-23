@@ -1,0 +1,1 @@
+"""Automotive AI & Vehicle Context QA validation package."""

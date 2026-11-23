@@ -1,0 +1,52 @@
+name: Automotive AI & Vehicle Context QA Gate
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  validate-release-candidate:
+    name: Data Quality, Pytest Gates & Deterministic Replay Report
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Stage 1 - Data Quality & Referential Integrity Checks
+        run: |
+          pytest -m "data_quality or integrity" -v --junitxml=reports/data_quality_junit.xml
+
+      - name: Stage 2 - Model Safety, Latency & Network Timing Gates
+        if: always()
+        run: |
+          pytest -m "safety or performance or network" -v -s --junitxml=reports/functional_gates_junit.xml
+
+      - name: Stage 3 - Deterministic Replay & Validation Report Generation
+        if: always()
+        run: |
+          python run_validation.py --data-dir data --output reports/VALIDATION_REPORT.md
+
+      - name: Retain Validation Reports & Test Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: automotive-qa-validation-artifacts
+          path: |
+            reports/VALIDATION_REPORT.md
+            reports/*.xml
+          retention-days: 30
