@@ -1,8 +1,8 @@
 # Automotive AI Perception & Vehicle Context QA Validation
 
-Reproducible validation suite to evaluate a release candidate combining an updated pedestrian perception model (`2.5.0` vs. baseline `2.4.1`) and ECU/network software against synthetic fleet captures.
+Updated pedestrian perception model (`2.5.0` vs. baseline `2.4.1`) and ECU/network software against synthetic fleet captures.
 
-> **Scope Note:** All validation thresholds evaluated in this repository (e.g., p95 latency <= 150 ms) are interview-exercise release gates, not production ISO 26262 / SOTIF safety criteria.
+> **Scope Note:** Validation thresholds: p95 latency <= 150 ms
 
 ---
 
