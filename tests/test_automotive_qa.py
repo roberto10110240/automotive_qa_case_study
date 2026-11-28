@@ -1,4 +1,5 @@
 import pytest
+import pandas as pd
 from src.qa_analyzer import (
     load_datasets,
     validate_schemas,
@@ -226,3 +227,39 @@ def test_vehicle_context_correlation(datasets):
 
     for col, table in summary["signal_correlations"].items():
         print(f"\n[CORRELATION: is_gap_violation vs {col}]\n{table.to_string()}")
+
+@pytest.mark.data_quality
+def test_mixed_exact_and_conflicting_duplicates_count():
+    """
+    Verifica que cuando una misma llave (fleet_run_id, model_version) tiene
+    duplicados exactos mezclados con una fila divergente (ej. 2 idénticas + 1 distinta),
+    se reporten las 3 filas en conflicting_duplicates y toda la llave quede fuera
+    de valid_predictions_no_conflicts.
+    """
+    df_mixed = pd.DataFrame([
+        # Llave mixta: 2 filas exactas + 1 conflictiva = 3 filas afectadas
+        {"fleet_run_id": "RUN_MIXED", "model_version": "2.5.0", "predicted_pedestrian": 1, "confidence": 0.91, "inference_latency_ms": 40.0},
+        {"fleet_run_id": "RUN_MIXED", "model_version": "2.5.0", "predicted_pedestrian": 1, "confidence": 0.91, "inference_latency_ms": 40.0},
+        {"fleet_run_id": "RUN_MIXED", "model_version": "2.5.0", "predicted_pedestrian": 0, "confidence": 0.35, "inference_latency_ms": 42.0},
+        # Llave limpia para RUN_MIXED en 2.4.1
+        {"fleet_run_id": "RUN_MIXED", "model_version": "2.4.1", "predicted_pedestrian": 1, "confidence": 0.88, "inference_latency_ms": 38.0},
+        # Llave con duplicado exacto puro (2 filas idénticas -> debe deduplicarse a 1)
+        {"fleet_run_id": "RUN_EXACT", "model_version": "2.4.1", "predicted_pedestrian": 0, "confidence": 0.12, "inference_latency_ms": 35.0},
+        {"fleet_run_id": "RUN_EXACT", "model_version": "2.4.1", "predicted_pedestrian": 0, "confidence": 0.12, "inference_latency_ms": 35.0},
+        {"fleet_run_id": "RUN_EXACT", "model_version": "2.5.0", "predicted_pedestrian": 0, "confidence": 0.10, "inference_latency_ms": 36.0},
+    ])
+
+    audit = audit_model_predictions(df_mixed)
+
+    # 1. Las 3 filas de RUN_MIXED (2.5.0) deben reportarse como conflictivas
+    assert len(audit["conflicting_duplicates"]) == 3
+    assert (audit["conflicting_duplicates"]["fleet_run_id"] == "RUN_MIXED").all()
+
+    # 2. Solo las 2 filas de RUN_EXACT (2.4.1) deben quedar en exact_duplicates
+    assert len(audit["exact_duplicates"]) == 2
+    assert (audit["exact_duplicates"]["fleet_run_id"] == "RUN_EXACT").all()
+
+    # 3. Ninguna fila de (RUN_MIXED, 2.5.0) debe sobrevivir en valid_predictions_no_conflicts
+    valid = audit["valid_predictions_no_conflicts"]
+    assert not ((valid["fleet_run_id"] == "RUN_MIXED") & (valid["model_version"] == "2.5.0")).any()
+    assert len(valid) == 3  # (RUN_MIXED, 2.4.1), (RUN_EXACT, 2.4.1), (RUN_EXACT, 2.5.0)

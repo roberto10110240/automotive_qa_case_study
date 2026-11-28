@@ -59,35 +59,37 @@ def audit_scenario_catalog(df_scenarios: pd.DataFrame) -> dict[str, pd.DataFrame
         "no_ped_with_distance": no_ped_with_distance,
         "ped_missing_distance": ped_missing_distance,
     }
-
-
 def audit_model_predictions(df_preds: pd.DataFrame) -> dict:
     """
     Identifica duplicados exactos, duplicados conflictivos (misma llave
     fleet_run_id + model_version con distintos valores) y registros faltantes.
     Regla README:
     - Duplicados exactos pueden excluirse tras ser reportados.
-    - Duplicados conflictivos invalidan las métricas afectadas.
+    - Duplicados conflictivos invalidan las métricas afectadas (toda la llave).
     """
     key_cols = ["fleet_run_id", "model_version"]
+    value_cols = [c for c in df_preds.columns if c not in key_cols]
 
-    # 1. Duplicados exactos en todas las columnas
-    exact_dups = df_preds[df_preds.duplicated(keep=False)]
-
-    # 2. Duplicados por llave primaria que NO son duplicados exactos (conflictivos)
-    key_dups = df_preds[df_preds.duplicated(subset=key_cols, keep=False)]
-    conflicting_dups = key_dups.drop(exact_dups.index)
-
-    # 3. Eliminar duplicados exactos tras reportarlos y excluir llaves conflictivas de métricas limpias
-    no_exact = df_preds.drop_duplicates(keep="first").copy()
-    conflicting_keys = set(zip(conflicting_dups["fleet_run_id"], conflicting_dups["model_version"]))
-
-    is_conflicting_key = no_exact.apply(
-        lambda r: (r["fleet_run_id"], r["model_version"]) in conflicting_keys, axis=1
+    # Contar cuántas filas totales y cuántas combinaciones distintas de valores tiene cada llave
+    # dropna=False asegura que NaN == NaN se trate como igual y no como conflicto falso
+    total_per_key = df_preds.groupby(key_cols, dropna=False)[key_cols[0]].transform("size")
+    distinct_vals_per_key = (
+        df_preds.assign(_row_sig=pd.util.hash_pandas_object(df_preds[value_cols], index=False))
+        .groupby(key_cols, dropna=False)["_row_sig"]
+        .transform("nunique")
     )
-    valid_predictions = no_exact[~is_conflicting_key].copy()
 
-    # 4. Verificar emparejamiento entre versiones de modelo
+    is_conflicting = (total_per_key > 1) & (distinct_vals_per_key > 1)
+    is_pure_exact = (total_per_key > 1) & (distinct_vals_per_key == 1)
+
+    conflicting_dups = df_preds[is_conflicting].copy()
+    exact_dups = df_preds[is_pure_exact].copy()
+
+    # Eliminar duplicados exactos tras reportarlos y excluir llaves conflictivas de métricas limpias
+    no_exact = df_preds.drop_duplicates(keep="first").copy()
+    valid_predictions = df_preds[~is_conflicting].drop_duplicates(keep="first").copy()
+
+    # Verificar emparejamiento entre versiones de modelo
     pivot_versions = valid_predictions.pivot(
         index="fleet_run_id", columns="model_version", values="predicted_pedestrian"
     )
@@ -100,7 +102,6 @@ def audit_model_predictions(df_preds: pd.DataFrame) -> dict:
         "clean_predictions": no_exact,
         "valid_predictions_no_conflicts": valid_predictions,
     }
-
 
 def _compute_classification_metrics(df: pd.DataFrame) -> dict:
     """Calcula TP, FP, TN, FN, Precision, Recall, FNR y latencia p95 para un subconjunto."""
