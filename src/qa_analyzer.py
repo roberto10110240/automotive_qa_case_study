@@ -278,11 +278,22 @@ def check_risk_priority_misses(
 def evaluate_p95_latency(df_preds: pd.DataFrame, threshold_ms: float = 150.0) -> dict:
     """Calcula la latencia p95 por versión de modelo y evalúa contra el límite de 150 ms."""
     results = {}
-    for version, group in df_preds.groupby("model_version"):
-        p95 = float(np.percentile(group["inference_latency_ms"].dropna(), 95))
+    if df_preds.empty or "inference_latency_ms" not in df_preds.columns:
+        return results
+
+    for version, group in df_preds.groupby("model_version", dropna=False):
+        values = pd.to_numeric(group["inference_latency_ms"], errors="coerce").dropna()
+        if values.empty:
+            results[str(version)] = {
+                "p95_ms": None,
+                "passes_limit": False
+            }
+            continue
+
+        p95 = float(np.percentile(values, 95))
         results[str(version)] = {
             "p95_ms": round(p95, 2),
-            "passes_limit": p95 <= threshold_ms,
+            "passes_limit": bool(p95 <= threshold_ms)
         }
     return results
 

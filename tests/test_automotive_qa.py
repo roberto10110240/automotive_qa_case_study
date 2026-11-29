@@ -1,4 +1,5 @@
 import pytest
+import pandas as pd
 from src.qa_analyzer import (
     load_datasets,
     validate_schemas,
@@ -226,3 +227,19 @@ def test_vehicle_context_correlation(datasets):
 
     for col, table in summary["signal_correlations"].items():
         print(f"\n[CORRELATION: is_gap_violation vs {col}]\n{table.to_string()}")
+
+@pytest.mark.performance
+def test_evaluate_p95_latency_no_usable_samples():
+    """Verifica que una versión sin muestras válidas de latencia no aborte el cálculo."""
+    df_preds = pd.DataFrame([
+        {"fleet_run_id": "R1", "model_version": "2.4.1", "predicted_pedestrian": 1, "confidence": 0.9, "inference_latency_ms": 40.0},
+        {"fleet_run_id": "R1", "model_version": "2.5.0", "predicted_pedestrian": 0, "confidence": 0.2, "inference_latency_ms": float("nan")},
+        {"fleet_run_id": "R2", "model_version": "2.5.0", "predicted_pedestrian": 1, "confidence": 0.8, "inference_latency_ms": None},
+    ])
+
+    report = evaluate_p95_latency(df_preds, threshold_ms=150.0)
+
+    assert "2.5.0" in report
+    assert report["2.5.0"]["p95_ms"] is None
+    assert report["2.5.0"]["passes_limit"] is False
+    assert report["2.4.1"]["passes_limit"] is True

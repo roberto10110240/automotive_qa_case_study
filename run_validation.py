@@ -218,7 +218,8 @@ def run_pipeline(data_dir: Path, output_path: Path) -> int:
     ])
     for ver, stats in latency_report.items():
         status_str = "PASS" if stats["passes_limit"] else "FAIL"
-        lines.append(f"- **Model `{ver}`:** p95 = `{stats['p95_ms']} ms` -> **{status_str}**")
+        p95_display = f"{stats['p95_ms']} ms" if stats["p95_ms"] is not None else "N/A (no usable samples)"
+        lines.append(f"- **Model `{ver}`:** p95 = `{p95_display}` -> **{status_str}**")
 
     lines.extend([
         "",
