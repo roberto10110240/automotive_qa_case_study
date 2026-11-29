@@ -163,14 +163,20 @@ def compare_models_by_slices(
     if slice_cols is None:
         slice_cols = ["vehicle_variant", "visibility", "weather"]
 
+    expected_paired_versions = {"2.4.1", "2.5.0"}
+
     merged = (
         df_valid_preds.merge(df_runs, on="fleet_run_id", how="inner")
         .merge(df_scenarios, on="scenario_id", how="inner")
     )
 
     if paired_only:
-        versions_per_run = merged.groupby("fleet_run_id")["model_version"].nunique()
-        paired_runs = versions_per_run[versions_per_run == 2].index
+        run_versions = (
+            merged.assign(_ver=merged["model_version"].astype(str))
+            .groupby("fleet_run_id")["_ver"]
+            .apply(set)
+        )
+        paired_runs = run_versions[run_versions == expected_paired_versions].index
         merged = merged[merged["fleet_run_id"].isin(paired_runs)].copy()
 
     paired_runs_count = int(merged["fleet_run_id"].nunique())
@@ -209,7 +215,6 @@ def compare_models_by_slices(
             })
 
     return pd.DataFrame(rows), review_excluded_count, paired_runs_count
-
 
 def build_dual_review_comparison(
         df_scenarios: pd.DataFrame,

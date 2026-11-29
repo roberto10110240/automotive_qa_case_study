@@ -1,4 +1,5 @@
 import pytest
+import pandas as pd
 from src.qa_analyzer import (
     load_datasets,
     validate_schemas,
@@ -10,6 +11,7 @@ from src.qa_analyzer import (
     evaluate_p95_latency,
     check_network_gaps,
     investigate_vehicle_context,
+    compare_models_by_slices
 )
 
 
@@ -226,3 +228,36 @@ def test_vehicle_context_correlation(datasets):
 
     for col, table in summary["signal_correlations"].items():
         print(f"\n[CORRELATION: is_gap_violation vs {col}]\n{table.to_string()}")
+
+@pytest.mark.safety
+def test_paired_only_excludes_unrelated_versions():
+    """Verifica que paired_only=True solo incluya fleet_run_id con 2.4.1 y 2.5.0."""
+    df_scenarios = pd.DataFrame({
+        "scenario_id": ["S1", "S2"],
+        "actual_pedestrian": [1, 0],
+        "object_distance_m": [12.0, float("nan")],
+        "visibility": ["clear", "clear"],
+        "weather": ["dry", "dry"],
+        "annotation_status": ["verified", "verified"],
+    })
+    df_runs = pd.DataFrame({
+        "fleet_run_id": ["RUN_VALID", "RUN_UNRELATED"],
+        "scenario_id": ["S1", "S2"],
+        "vehicle_variant": ["V1", "V1"],
+    })
+    df_preds = pd.DataFrame([
+        # Par válido 2.4.1 + 2.5.0
+        {"fleet_run_id": "RUN_VALID", "model_version": "2.4.1", "predicted_pedestrian": 1, "confidence": 0.9, "inference_latency_ms": 80.0},
+        {"fleet_run_id": "RUN_VALID", "model_version": "2.5.0", "predicted_pedestrian": 1, "confidence": 0.95, "inference_latency_ms": 75.0},
+        # Par no deseado 2.4.1 + 2.6.0
+        {"fleet_run_id": "RUN_UNRELATED", "model_version": "2.4.1", "predicted_pedestrian": 0, "confidence": 0.6, "inference_latency_ms": 90.0},
+        {"fleet_run_id": "RUN_UNRELATED", "model_version": "2.6.0", "predicted_pedestrian": 0, "confidence": 0.7, "inference_latency_ms": 85.0},
+    ])
+
+    df_metrics, _, paired_count = compare_models_by_slices(
+        df_scenarios, df_runs, df_preds, paired_only=True
+    )
+
+    assert paired_count == 1
+    assert set(df_metrics["model_version"].unique()) == {"2.4.1", "2.5.0"}
+    assert "2.6.0" not in set(df_metrics["model_version"].unique())
