@@ -313,27 +313,107 @@ def investigate_vehicle_context(
     if violations.empty:
         return violations
 
-    enriched = violations.merge(df_runs, on="fleet_run_id", how="left")
+    return _attach_ecu_and_diagnostics(
+        df_events=violations,
+        df_runs=df_runs,
+        df_manifest=df_manifest,
+        df_diagnostics=df_diagnostics,
+    )
 
-    # Si network_events o diagnostic_snapshots incluyen 'ecu', enriquecemos con manifest y snapshots
-    if "ecu" in enriched.columns:
-        enriched = enriched.merge(
-            df_manifest, on=["vehicle_variant", "ecu"], how="left", suffixes=("", "_manifest")
-        ).merge(
-            df_diagnostics, on=["fleet_run_id", "ecu"], how="left", suffixes=("", "_diag")
-        )
+def _attach_ecu_and_diagnostics(
+    df_events: pd.DataFrame,
+    df_runs: pd.DataFrame,
+    df_manifest: pd.DataFrame,
+    df_diagnostics: pd.DataFrame,
+) -> pd.DataFrame:
+    """
+    Enriquece eventos con fleet_runs, resuelve la ECU desde ecu / source_ecu /
+    destination_ecu (priorizando ECUs con snapshot diagnóstico en el run) y cruza
+    con ecu_manifest y diagnostic_snapshots sin duplicar filas.
+    """
+    enriched = df_events.merge(df_runs, on="fleet_run_id", how="left")
+    if enriched.empty:
+        enriched = enriched.copy()
+        enriched["ecu"] = pd.Series(dtype="object")
+        for col in df_diagnostics.columns:
+            if col not in {"fleet_run_id", "ecu"} and col not in enriched.columns:
+                enriched[col] = np.nan
+        return enriched
+
+    diag_lookup: dict[tuple, dict] = {}
+    diag_by_run: dict[object, list[tuple[object, dict]]] = {}
+    diag_cols = [c for c in df_diagnostics.columns if c not in {"fleet_run_id", "ecu"}]
+
+    for _, row in df_diagnostics.iterrows():
+        run_id = row["fleet_run_id"]
+        ecu_val = row["ecu"]
+        payload = {c: row[c] for c in diag_cols}
+        diag_lookup[(run_id, ecu_val)] = payload
+        diag_by_run.setdefault(run_id, []).append((ecu_val, payload))
+
+    def _resolve_single_row(row: pd.Series) -> tuple[object, dict]:
+        run_id = row["fleet_run_id"]
+
+        # 1. Si trae 'ecu' explícita, usarla directamente
+        if "ecu" in row.index and pd.notna(row["ecu"]):
+            chosen_ecu = row["ecu"]
+            return chosen_ecu, diag_lookup.get((run_id, chosen_ecu), {})
+
+        # 2. Recolectar candidatas de source_ecu y destination_ecu en orden
+        candidates = []
+        for col in ("source_ecu", "destination_ecu"):
+            if col in row.index and pd.notna(row[col]):
+                if row[col] not in candidates:
+                    candidates.append(row[col])
+
+        if candidates:
+            # Preferir la candidata que tenga diagnóstico registrado en este fleet_run_id
+            matching_with_diag = [c for c in candidates if (run_id, c) in diag_lookup]
+            if matching_with_diag:
+                # Si ambas tienen diagnóstico, priorizar destination_ecu (receptor/afectado) si está presente
+                if "destination_ecu" in row.index and row["destination_ecu"] in matching_with_diag:
+                    chosen_ecu = row["destination_ecu"]
+                else:
+                    chosen_ecu = matching_with_diag[0]
+                return chosen_ecu, diag_lookup[(run_id, chosen_ecu)]
+
+            # Ninguna candidata tiene diagnóstico en este run: conservar primera candidata sin inventar datos
+            chosen_ecu = candidates[0]
+            return chosen_ecu, {}
+
+        # 3. Sin columnas de ECU: si hay un único snapshot para el run, adjuntarlo; si hay varios, no expandir
+        run_diags = diag_by_run.get(run_id, [])
+        if len(run_diags) == 1:
+            chosen_ecu, payload = run_diags[0]
+            return chosen_ecu, payload
+
+        return pd.NA, {}
+
+    resolved_ecus = []
+    resolved_payloads = []
+    for _, row in enriched.iterrows():
+        ecu_out, payload_out = _resolve_single_row(row)
+        resolved_ecus.append(ecu_out)
+        resolved_payloads.append(payload_out)
+
+    if "ecu" not in enriched.columns:
+        enriched["ecu"] = resolved_ecus
     else:
-        # Si no hay columna ecu directa en network_events, asociamos los diagnósticos del run
+        enriched["ecu"] = enriched["ecu"].combine_first(pd.Series(resolved_ecus, index=enriched.index))
+
+    if not df_manifest.empty and "ecu" in df_manifest.columns and "vehicle_variant" in enriched.columns:
         enriched = enriched.merge(
-            df_diagnostics, on="fleet_run_id", how="left", suffixes=("", "_diag")
+            df_manifest,
+            on=["vehicle_variant", "ecu"],
+            how="left",
+            suffixes=("", "_manifest"),
         )
-        if "ecu" in enriched.columns:
-            enriched = enriched.merge(
-                df_manifest, on=["vehicle_variant", "ecu"], how="left", suffixes=("", "_manifest")
-            )
+
+    for col in diag_cols:
+        target_col = col if col not in enriched.columns else f"{col}_diag"
+        enriched[target_col] = [p.get(col, np.nan) for p in resolved_payloads]
 
     return enriched
-
 
 def summarize_vehicle_context_signals(
         df_network: pd.DataFrame,
@@ -355,23 +435,12 @@ def summarize_vehicle_context_signals(
     net = df_network.copy()
     net["is_gap_violation"] = net["observed_gap_ms"] > net["expected_max_gap_ms"]
 
-    # Enriquecer toda la tabla de eventos con variante de vehículo y diagnósticos/ECU
-    enriched_all = net.merge(df_runs, on="fleet_run_id", how="left")
-
-    if "ecu" in enriched_all.columns:
-        enriched_all = enriched_all.merge(
-            df_manifest, on=["vehicle_variant", "ecu"], how="left", suffixes=("", "_manifest")
-        ).merge(
-            df_diagnostics, on=["fleet_run_id", "ecu"], how="left", suffixes=("", "_diag")
-        )
-    else:
-        enriched_all = enriched_all.merge(
-            df_diagnostics, on="fleet_run_id", how="left", suffixes=("", "_diag")
-        )
-        if "ecu" in enriched_all.columns:
-            enriched_all = enriched_all.merge(
-                df_manifest, on=["vehicle_variant", "ecu"], how="left", suffixes=("", "_manifest")
-            )
+    enriched_all = _attach_ecu_and_diagnostics(
+        df_events=net,
+        df_runs=df_runs,
+        df_manifest=df_manifest,
+        df_diagnostics=df_diagnostics,
+    )
 
     # 1. Resumen por tipo de red (CAN vs Ethernet) y canal
     group_cols_bus = [c for c in ["network", "channel", "signal_or_service"] if c in enriched_all.columns]
@@ -400,7 +469,6 @@ def summarize_vehicle_context_signals(
 
     signal_correlations = {}
     for col in candidate_signal_cols:
-        # Comparar distribución del indicador entre eventos con violación de gap vs eventos normales
         ct = pd.crosstab(
             enriched_all["is_gap_violation"],
             enriched_all[col].fillna("MISSING"),
