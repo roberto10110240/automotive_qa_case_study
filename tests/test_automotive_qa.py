@@ -1,4 +1,5 @@
 import pytest
+import pandas as pd
 from src.qa_analyzer import (
     load_datasets,
     validate_schemas,
@@ -226,3 +227,126 @@ def test_vehicle_context_correlation(datasets):
 
     for col, table in summary["signal_correlations"].items():
         print(f"\n[CORRELATION: is_gap_violation vs {col}]\n{table.to_string()}")
+
+def test_vehicle_context_does_not_duplicate_events_across_ecus():
+    """
+    Verifica que un fleet_run_id con diagnósticos en múltiples ECUs no duplique
+    eventos de red ni mezcle señales diagnósticas al resolver source_ecu/destination_ecu.
+    """
+    df_runs = pd.DataFrame([
+        {"fleet_run_id": "RUN_DUAL_ECU", "scenario_id": "SCN_01", "vehicle_variant": "VAR_A"},
+    ])
+
+    df_manifest = pd.DataFrame([
+        {"vehicle_variant": "VAR_A", "ecu": "ECU_A"},
+        {"vehicle_variant": "VAR_A", "ecu": "ECU_B"},
+    ])
+
+    df_diagnostics = pd.DataFrame([
+        {"fleet_run_id": "RUN_DUAL_ECU", "ecu": "ECU_A", "bus_off": 1, "error_frames": 5},
+        {"fleet_run_id": "RUN_DUAL_ECU", "ecu": "ECU_B", "bus_off": 0, "error_frames": 0},
+    ])
+
+    df_network = pd.DataFrame([
+        {
+            "event_id": "EVT_1",
+            "fleet_run_id": "RUN_DUAL_ECU",
+            "network": "CAN",
+            "channel": "CH1",
+            "source_ecu": "ECU_A",
+            "destination_ecu": "ECU_B",
+            "expected_max_gap_ms": 20.0,
+            "observed_gap_ms": 35.0,
+        },
+        {
+            "event_id": "EVT_2",
+            "fleet_run_id": "RUN_DUAL_ECU",
+            "network": "CAN",
+            "channel": "CH1",
+            "source_ecu": "ECU_B",
+            "destination_ecu": "ECU_A",
+            "expected_max_gap_ms": 20.0,
+            "observed_gap_ms": 10.0,
+        },
+    ])
+
+    summary = summarize_vehicle_context_signals(
+        df_network=df_network,
+        df_runs=df_runs,
+        df_manifest=df_manifest,
+        df_diagnostics=df_diagnostics,
+    )
+
+    bus_summary = summary["bus_summary"]
+    assert int(bus_summary["total_events"].sum()) == len(df_network)
+    assert int(bus_summary["gap_violations"].sum()) == 1
+
+    enriched = summary["enriched_events"]
+    assert len(enriched) == len(df_network)
+
+    evt1 = enriched[enriched["event_id"] == "EVT_1"].iloc[0]
+    evt2 = enriched[enriched["event_id"] == "EVT_2"].iloc[0]
+    assert evt1["ecu"] == "ECU_B"
+    assert evt1["bus_off"] == 0
+    assert evt2["ecu"] == "ECU_A"
+    assert evt2["bus_off"] == 1
+
+
+def test_vehicle_context_edge_cases_partial_diag_and_missing_ecu_cols():
+    """
+    Cubre dos casos borde en una corrida con múltiples diagnósticos:
+    - Evento con source_ecu/destination_ecu donde solo una ECU tiene snapshot.
+    - Evento sin columnas ECU en un run con múltiples diagnósticos (no duplica filas).
+    """
+    df_runs = pd.DataFrame([
+        {"fleet_run_id": "RUN_EDGE", "scenario_id": "SCN_02", "vehicle_variant": "VAR_B"},
+    ])
+    df_manifest = pd.DataFrame([
+        {"vehicle_variant": "VAR_B", "ecu": "ECU_SRC"},
+        {"vehicle_variant": "VAR_B", "ecu": "ECU_DST"},
+    ])
+    df_diagnostics = pd.DataFrame([
+        {"fleet_run_id": "RUN_EDGE", "ecu": "ECU_SRC", "bus_off": 1, "error_frames": 3},
+        {"fleet_run_id": "RUN_EDGE", "ecu": "ECU_OTHER", "bus_off": 0, "error_frames": 0},
+    ])
+    df_network = pd.DataFrame([
+        {
+            "event_id": "EVT_PARTIAL",
+            "fleet_run_id": "RUN_EDGE",
+            "network": "Ethernet",
+            "channel": "ETH0",
+            "source_ecu": "ECU_SRC",
+            "destination_ecu": "ECU_DST",
+            "expected_max_gap_ms": 15.0,
+            "observed_gap_ms": 25.0,
+        },
+        {
+            "event_id": "EVT_NO_ECU",
+            "fleet_run_id": "RUN_EDGE",
+            "network": "Ethernet",
+            "channel": "ETH0",
+            "expected_max_gap_ms": 15.0,
+            "observed_gap_ms": 12.0,
+        },
+    ])
+
+    summary = summarize_vehicle_context_signals(
+        df_network=df_network,
+        df_runs=df_runs,
+        df_manifest=df_manifest,
+        df_diagnostics=df_diagnostics,
+    )
+
+    bus_summary = summary["bus_summary"]
+    assert int(bus_summary["total_events"].sum()) == len(df_network)
+    assert int(bus_summary["gap_violations"].sum()) == 1
+
+    enriched = summary["enriched_events"]
+    assert len(enriched) == len(df_network)
+
+    evt_partial = enriched[enriched["event_id"] == "EVT_PARTIAL"].iloc[0]
+    assert evt_partial["ecu"] == "ECU_SRC"
+    assert evt_partial["bus_off"] == 1
+
+    evt_no_ecu = enriched[enriched["event_id"] == "EVT_NO_ECU"].iloc[0]
+    assert pd.isna(evt_no_ecu["bus_off"])
